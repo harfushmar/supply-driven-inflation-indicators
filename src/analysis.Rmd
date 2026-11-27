@@ -1,0 +1,1516 @@
+---
+title: "Modelo de factores de oferta inf"
+author: "María Harfush"
+date: "2025-04-28"
+output:
+  word_document:
+    toc: false
+    number_sections: false
+
+---
+#Importar librerías necesarias
+```{r}
+library(tibble)
+library(dplyr)
+library(kableExtra)
+library(readxl)
+library(shiny)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+library(dplyr)
+library(broom)
+library(car)
+library(purrr)
+library(MASS)
+library(tseries)
+library(sandwich)
+library(lmtest)
+library(zoo)
+```
+## Importar hojas de cálculo necesarias
+```{r pressure, echo=FALSE}
+leer_hoja <- function(sheet_name, range = NULL) 
+{
+  read_excel("../data/raw/inflation_supply_factors.xlsx",
+  #Cambiar ruta
+             sheet = sheet_name,
+             col_names = TRUE,
+             col_types = NULL,
+             na = c("", "N/E", "NA"),
+             trim_ws = TRUE,
+             range = range)
+}
+sheets <- list(
+  list(name = "CPI-MX", range = NULL),
+  list(name = "Energ", range = NULL),
+  list(name = "TC", range = NULL),
+  list(name = "Expectativas", range = NULL),
+  list(name = "Comm", range = NULL),
+  list(name = "GSCPI", range = NULL),
+  list(name = "SBC", range = NULL),
+  list(name = "E", range = NULL),  
+  list(name = "EXPINF", range = NULL),
+  list(name = "PCE", range = NULL),
+  list(name = "PCE_E", range = NULL),
+  list(name = "CPIENG", range = NULL),
+  list(name = "AETP", range = NULL),
+  list(name = "PCE_U", range = NULL),
+  list(name = "ECIWAG", range = NULL))
+sheets_data <- list()
+for (sheet in sheets)
+{
+  sheets_data[[sheet$name]] <- leer_hoja(sheet$name, range = sheet$range)
+}
+data  <- sheets_data[["CPI-MX"]]
+Energ <- sheets_data[["Energ"]]
+TC    <- sheets_data[["TC"]]
+Suby  <- sheets_data[["Expectativas"]]
+Comm  <- sheets_data[["Comm"]]
+GSCPI <- sheets_data[["GSCPI"]]
+SBC   <- sheets_data[["SBC"]]
+PCE   <- sheets_data[["PCE"]]
+E     <- sheets_data[["E"]]
+EXPINF<- sheets_data[["EXPINF"]]
+PCE_E <- sheets_data[["PCE_E"]]
+ECIWAG<- sheets_data[["ECIWAG"]]
+CPIENG<- sheets_data[["CPIENG"]]
+PCE_U <- sheets_data[["PCE_U"]]
+AETP  <- sheets_data[["AETP"]]
+
+tail(data)
+tail(AETP,12)
+tail(PCE_U)
+```
+#Ajuste estacional - base de datos de genéricos México
+** No es necesario correr el código para resolver el problema de Estados Unidos
+```{r}
+header_data <- data[1:3, ]
+datos_t <- data[-c(1:3), ]
+datos_t$date <- as.Date(datos_t$date)
+tasa_anual <- function(x) {
+  if (is.numeric(x)) {return(100 * ((x / lag(x, 12)) - 1))} 
+  else {return(rep(NA, length(x)))
+  }
+}
+data_y <- datos_t %>% mutate_at(vars(-date), tasa_anual)
+data_y_long <- data_y %>% pivot_longer(cols = -date, names_to = "gen", values_to = "tasa_anual")
+datos_long <- datos_t %>% pivot_longer(cols = -date, names_to = "gen", values_to = "INPC")
+datos_totales <- datos_long %>% inner_join(data_y_long, by = c("date" = "date", "gen" = "gen"))
+D <- xts(datos_t[,-1], order.by = datos_t$date)
+D <- ts(as.matrix(D), start = c(2003, 1), frequency = 12)
+print(D)
+print(header_data)
+```
+# Ajuste estacional ARIMA X13 
+** No es necesario correr el código para resolver el problema de Estados Unidos
+```{r}
+reverse_ts <- function(y) {
+  ts(rev(y), start = tsp(y)[1L], frequency = frequency(y))
+}
+
+col_names <- colnames(D)
+
+sa <- c()
+fails <- matrix(NA, nrow = NCOL(D), ncol = 5)
+
+for (i in 1:NCOL(D)) {
+  NN <- sum(is.na(D[, i]))
+  d <- D[!is.na(D[, i]), i]
+  t <- time(D[, i])[!is.na(D[, i])]
+
+  d <- ts(d, start = c(floor(t[1]), (t[1] - floor(t[1]) + 1 / 12) * 12), frequency = 12)
+
+  print(paste0("Genérico por Ajustar: ", colnames(D)[i]))
+  print(paste0("ID Genérico por Ajustar: ", i))
+
+  if (class(try(Dm <- seas(d, x11 = ""))) == "try-error") {
+    print("Auto:Fail")
+    if (class(try(seas(d, regression.aictest = c("td", "seasonal"), x11 = ""))) == "try-error") {
+      print("Calendar & Outliers:Fail")
+      if (!class(try(seas(d, regression.aictest = c("td", "seasonal"), outlier = NULL, x11 = ""))) == "try-error") {
+        print("Outliers: FAIL")
+        Dm <- seas(d, regression.aictest = c("td", "seasonal"), outlier = NULL, x11 = "")
+        fails[i, ] <- c(1, 1, 0, 0, 0)
+      } else if (!class(try(seas(d, regression.aictest = NULL, x11 = ""))) == "try-error") {
+        print("Calendar: FAIL")
+        Dm <- seas(d, regression.aictest = NULL, x11 = "")
+        fails[i, ] <- c(1, 0, 1, 0, 0)
+      } else if (!class(try(seas(d, regression.aictest = NULL, outlier = NULL, x11 = ""))) == "try-error") {
+        print("REMOVE: CALENDAR & OUTLIERS")
+        Dm <- seas(d, regression.aictest = NULL, outlier = NULL, x11 = "")
+        fails[i, ] <- c(1, 1, 1, 1, 0)
+      } else {
+        print("Manually X11 Procedure")
+        d <- log(d)
+        dup <- d
+        ddw <- reverse_ts(d)
+
+        mod <- auto.arima(dup, max.p = 12, max.q = 12, max.P = 12, max.Q = 12,
+                          max.d = 1, max.D = 1, seasonal = TRUE, stepwise = FALSE, parallel = FALSE)
+        f <- forecast::forecast(mod, h = 11)
+        dup <- c(dup, f$mean)
+
+        mod <- auto.arima(ddw, max.p = 12, max.q = 11, max.P = 12, max.Q = 12,
+                          max.d = 1, max.D = 1, seasonal = TRUE, stepwise = FALSE, parallel = FALSE)
+        f <- forecast::forecast(mod, h = 11)
+
+        t_start <- c(floor(t[1] - 10 / 12), ((t[1] - 10 / 12) - floor(t[1] - 10 / 12)) * 12)
+        d <- ts(c(reverse_ts(f$mean), dup), start = t_start, frequency = 12)
+
+        fx <- d / ma(ma(d, 6), 12)
+        fx <- na.omit(ma(ma(fx, 3), 3))
+
+        yfx <- tapply(fx, floor(time(fx)), mean)
+        yfx <- fx / yfx[as.character(floor(time(fx)))]
+
+        d <- c(rep(NA, NN), exp(d / yfx))
+        sa <- cbind(sa, d)
+
+        fails[i, ] <- c(1, 1, 1, 1, 1)
+        next
+      }
+    }
+  } else {
+    print("*** AUTO:OK ***")
+    Dm <- seas(d, x11 = "")
+    fails[i, ] <- c(0, 0, 0, 0, 0)
+  }
+
+  d <- c(rep(NA, NN), Dm[["data"]][, "seasonaladj"])
+  sa <- cbind(sa, d)
+}
+colnames(sa) <- col_names
+#head(sa)
+```
+#Preparación de datos después de ajuste estacional
+** No es necesario correr el código para resolver el problema de Estados Unidos
+```{r echo=FALSE}
+sa <- as.data.frame(sa)
+sa$date <- datos_t$date
+sa <- sa %>% relocate(date, .before = 1)
+colnames(header_data) <- colnames(sa)
+sa <- sa %>% filter(!if_all(-date, is.na))
+final_data <- bind_rows(header_data, sa)
+write.csv(final_data, "ajuste_estacional.csv", row.names = FALSE)
+data_sa <- read.csv("ajuste_estacional.csv")
+head(data_sa)
+```
+#Limpieza de la base de datos del índice de precios para México
+** No es necesario correr esta parte para resolver el problema de Estados Unidos
+```{r echo=FALSE}
+INPC_sa <- data_sa
+Wi_sa <- INPC_sa[2,]
+Wi_sa <- as.numeric(unlist(INPC_sa[2,-1]))
+Wi_sa <- Wi_sa / 100
+INPC_sa[4:nrow(INPC_sa), -1] <- mapply(`*`, INPC_sa[4:nrow(INPC_sa), -1], Wi_sa)
+    head(INPC_sa)
+    
+dummy <- data_sa[1,]
+dummy <- as.numeric(unlist(data_sa[1, -1]))
+
+cols_dummy1 <- c(1, which(dummy == 1) + 1) 
+cols_dummy0 <- c(1, which(dummy == 0) + 1)
+  subyacente_sa <- INPC_sa[, cols_dummy1]
+    no_subyacente_sa <- INPC_sa[, cols_dummy0]
+  subyacente_sa <- subyacente_sa[-c(1:2),]
+
+dummyh <- subyacente_sa[3,]
+dummyh <- as.numeric(unlist(subyacente_sa[1, -1]))
+
+  cols_dummy1 <- c(1, which(dummyh == 1) + 1) 
+  cols_dummy0 <- c(1, which(dummyh == 0) + 1)
+  INPC_sa_hist_sub <- subyacente_sa[, cols_dummy1]
+        gen_nuevos <- subyacente_sa[, cols_dummy0]
+  INPC_sa_hist_sub <- INPC_sa_hist_sub[-c(1:1),]
+
+  tasa_anual <- function(x){
+    tasas_anuales <- 100*((x/lag(x,12))-1)
+    return(tasas_anuales)
+  }
+
+  INPC <- as.data.frame(apply(INPC_sa_hist_sub[, -1], 2, tasa_anual))
+  INPC <- INPC[-(1:12), ]
+  INPC$date <- INPC_sa_hist_sub$date[-(1:12)]
+  INPC <- INPC[, c("date", setdiff(names(INPC), "date"))]
+  head(INPC)
+
+    head(no_subyacente_sa)
+    head(gen_nuevos)
+    head(INPC_sa_hist_sub)
+    head(INPC)
+```
+## Código para aumentar frecuencia del índice de Ganancias promedio de Estados Unidos - 
+  - Por medio de la metodología Denton Cholette amplia la frecuencia de salarios nominales de Estados Unidos de frecuencia trimestral a mensual.
+
+```{r echo=FALSE}
+series_trimestrales <- c("AETP")
+
+denton_dc_to_monthly_df <- function(df, date_col = "date",
+                                    series_names = NULL,
+                                    conversion = "mean",
+                                    conv_map = NULL,
+                                    criterion = "proportional",
+                                    h = 1,
+                                    end_of_month = FALSE) {
+  df <- df %>% arrange(.data[[date_col]])
+  if (is.null(series_names)) series_names <- setdiff(names(df), date_col)
+  out <- NULL
+  for (nm in series_names) {
+    if (!nm %in% names(df)) next
+    d2 <- df[, c(date_col, nm), drop = FALSE]
+    d2 <- d2[!is.na(d2[[nm]]), , drop = FALSE]
+    if (nrow(d2) == 0) next
+    dstart  <- min(d2[[date_col]])
+    start_y <- as.integer(format(dstart, "%Y"))
+    start_q <- ((as.integer(format(dstart, "%m")) - 1) %/% 3) + 1
+    y_q <- ts(d2[[nm]], start = c(start_y, start_q), frequency = 4)
+    conv <- if (!is.null(conv_map) && !is.null(conv_map[[nm]])) conv_map[[nm]] else conversion
+    fit <- tempdisagg::td(y_q ~ 1, to = "monthly", method = "denton-cholette",
+                          conversion = conv, criterion = criterion, h = h)
+    y_m <- predict(fit)
+    fechas <- as.Date(zoo::as.yearmon(time(y_m)), frac = as.numeric(end_of_month))
+    res <- tibble(date = fechas)
+    res[[nm]] <- as.numeric(y_m)
+    out <- if (is.null(out)) res else full_join(out, res, by = "date")
+  }
+  out %>% arrange(date)
+}
+
+denton_dc_batch <- function(df_names, date_col = "date",
+                            conversion = "mean", conv_map = NULL,
+                            criterion = "proportional", h = 1,
+                            end_of_month = FALSE, envir = .GlobalEnv) {
+  walk(df_names, function(nm){
+    df <- get(nm, envir = envir)
+    cols <- intersect(series_trimestrales, names(df))
+    res  <- denton_dc_to_monthly_df(df, date_col = date_col,
+                                    series_names = cols,
+                                    conversion = conversion,
+                                    conv_map = conv_map,
+                                    criterion = criterion,
+                                    h = h,
+                                    end_of_month = end_of_month)
+    assign(nm, res, envir = envir)
+  })
+  invisible(df_names)
+}
+denton_dc_batch(df_names = c("AETP"), date_col = "date")
+tail(AETP)
+```
+## Convertir a Variación anual
+  Suby  = componente subyacente
+  Comm  = índice de precios de commodities
+  SBC   = salarios base de cotización del IMSS
+** No es necesario correr esta parte para resolver el problema de Estados Unidos
+```{r echo=FALSE}
+## México
+TC_v <- apply(TC[, -1], 2, tasa_anual)
+TC_va <- as.data.frame(TC_v)
+TC_va$date <- TC$date#[-(1:12)]
+TC_va <- TC_va[, c("date", setdiff(names(TC_va), "date"))]
+TC_va <- na.omit(TC_va)
+head(TC_va)
+
+Comm_v <- apply(Comm[, -1], 2, tasa_anual)
+Comm_va <- as.data.frame(Comm_v)
+Comm_va$date <- Comm$date#[-(1:12)]
+Comm_va <- Comm_va[, c("date", setdiff(names(Comm_va), "date"))]
+Comm_va <- na.omit(Comm_va)
+head(Comm_va)
+
+SBC_v <- apply(SBC[, -1], 2, tasa_anual)
+SBC_va <- as.data.frame(SBC_v)
+SBC_va$date <- SBC$date#[-(1:12)]
+SBC_va <- SBC_va[, c("date", setdiff(names(SBC_va), "date"))]
+SBC_va <- na.omit(SBC_va)
+head(SBC_va)
+```
+# Variación anual de Estados Unidos
+  - Obtiene variación anual de los indicadores asociados a factores de oferta
+```{r echo=FALSE}
+  tasa_anual <- function(x){
+    tasas_anuales <- 100*((x/lag(x,12))-1)
+    return(tasas_anuales)
+  }
+
+## Estados Unidos
+E_v <- apply(E[, -1], 2, tasa_anual)
+E_va <- as.data.frame(E_v)
+E_va$date <- E$date#[-(1:12)]
+E_va <- E_va[, c("date", setdiff(names(E_va), "date"))]
+E_va <- na.omit(E_va)
+head(E_va)
+
+ECIWAG_v <- apply(ECIWAG[, -1], 2, tasa_anual)
+ECIWAG_va <- as.data.frame(ECIWAG_v)
+ECIWAG_va$date <- ECIWAG$date#[-(1:12)]
+ECIWAG_va <- ECIWAG_va[, c("date", setdiff(names(ECIWAG_va), "date"))]
+ECIWAG_va <- na.omit(ECIWAG_va)
+head(ECIWAG_va)
+
+AETP_v <- apply(AETP[, -1], 2, tasa_anual)
+AETP_va <- as.data.frame(AETP_v)
+AETP_va$date <- AETP$date#[-(1:12)]
+AETP_va <- AETP_va[, c("date", setdiff(names(AETP_va), "date"))]
+AETP_va <- na.omit(AETP_va)
+head(AETP_va)
+
+PCE_E_v <- apply(PCE_E[, -1], 2, tasa_anual)
+PCE_E_va <- as.data.frame(PCE_E_v)
+PCE_E_va$date <- PCE_E$date#[-(1:12)]
+PCE_E_va <- PCE_E_va[, c("date", setdiff(names(PCE_E_va), "date"))]
+PCE_E_va <- na.omit(PCE_E_va)
+head(PCE_E_va)
+
+CPIENG_v <- apply(CPIENG[, -1], 2, tasa_anual)
+CPIENG_va <- as.data.frame(CPIENG_v)
+CPIENG_va$date <- CPIENG$date#[-(1:12)]
+CPIENG_va <- CPIENG_va[, c("date", setdiff(names(CPIENG_va), "date"))]
+CPIENG_va <- na.omit(CPIENG_va)
+head(CPIENG_va)
+
+PCE <- PCE %>%
+  mutate(across(-date, as.numeric))
+
+PCE_v <- apply(PCE[, -1], 2, tasa_anual)
+PCE_va <- as.data.frame(PCE_v)
+PCE_va$date <- PCE$date
+PCE_va <- PCE_va[, c("date", setdiff(names(PCE_va), "date"))]
+PCE_va <- na.omit(PCE_va)
+  tail(PCE_va)
+  
+PCE_U_v <- apply(PCE_U[, -1], 2, tasa_anual)
+PCE_U_va <- as.data.frame(PCE_U_v)
+PCE_U_va$date <- PCE_U$date
+PCE_U_va <- PCE_va[, c("date", setdiff(names(PCE_U_va), "date"))]
+PCE_U_va <- na.omit(PCE_U_va)
+  tail(PCE_U_va)
+```
+## Diccionario de la base de datos de México
+INPC : Variación anual del índice de precios del genérico i.
+EXPC : Variación anual del índice de precios de los energéticos del índice de Precios al Productor (INPP)
+TC   : Variación anual del tipo de cambio peso dólar.(tasa de crecimiento anual)
+Comm : Variación anual de los precios de las materias primas excluyendo energéticos publicadas por el Banco Mundial
+GSCPI: Serie de choques de oferta de la Reserva Federal de Nueva York
+SBC  : Salarios base de cotización del IMSS Variación anual del salario base de cotización del IMSS.
+
+** No es necesario correr esta parte para resolver el problema de Estados Unidos
+```{r echo=FALSE}
+head(INPC)
+head(Suby_va)
+head(Energ)
+head(TC)
+head(Comm_va)
+head(GSCPI)
+head(SBC_va)
+```
+## Homogenización de la longitud de las bases de datos de mi regresión - México
+** No es necesario correr esta parte para resolver el problema de Estados Unidos
+```{r echo=FALSE}
+regresores_base <- Suby %>%
+   full_join(Energ,   by = "date") %>%
+   full_join(TC_va,   by = "date") %>%
+   full_join(Comm_va, by = "date") %>%
+   full_join(GSCPI,   by = "date") %>%
+   full_join(SBC_va,  by = "date") %>%
+arrange(date)
+
+regresores_base <- regresores_base %>%
+    filter(if_all(-date, ~ !is.na(.)))
+
+INPC$date <- as.Date(INPC$date)
+regresores_base$date <- as.Date(regresores_base$date)
+
+INPC_i <- INPC %>%
+  filter(date %in% regresores_base$date)
+    nrow(INPC_i) == nrow(regresores_base)
+head(INPC_i)
+regresores_base
+```
+## Base de datos Estado Unidos
+PCE   : Variación anual del índice de precios del genérico i. Table 2.4.5U. Personal Consumption Expenditures by Type of Product
+CPIENG: U.S. Bureau of Labor Statistics, Consumer Price Index for All Urban Consumers: Energy in U.S. City Average [CPIENGSL], retrieved from FRED, Federal Reserve Bank of St. Louis; https://fred.stlouisfed.org/series/CPIENGSL, October 21, 2025
+  https://apps.bea.gov/iTable/?categories=underlying&isuri=1&nipa_table_list=2017&reqid=19&step=3
+PCE-E : Variación anual del índice de precios de los energéticos (no subyacente)
+Personal consumption expenditures: Energy goods and services https://fred.stlouisfed.org/series/DNRGRC1M027SBEA
+Comm  : Variación anual de los precios de las materias primas excluyendo energéticos publicadas por el Banco Mundial
+GSCPI : Serie de choques de oferta de la Reserva Federal de Nueva York       https://www.newyorkfed.org/research/policy/gscpi#/overview
+E     : Real effective exchange rate, United States / Broad basket https://data.bis.org/topics/EER/BIS,WS_EER,1.0/M.R.B.US
+** Bases que no utilicé pero podrían funcionar como alternativa de presiones nominales **
+ECIWAG: Employment Cost Index: Wages and Salaries: Private Industry Workers https://fred.stlouisfed.org/series/ECIWAG
+MW-USA: Compensation in private industry and state and local government, 12-month percent change https://www.bls.gov/charts/employment-cost-index/compensation-in-private-industry-and-state-and-local-government-12-month-percent-change.htm
+## Homogenización de la longitud de las bases de datos de mi regresión - Estados Unidos
+```{r echo=FALSE}
+regresores_base_USA1 <- EXPINF %>%
+   full_join(CPIENG_va, by = "date") %>%
+   full_join(E_va,      by = "date") %>%
+   full_join(Comm_va,   by = "date") %>%
+   full_join(GSCPI,     by = "date") %>%
+   full_join(AETP_va,   by = "date") %>%
+arrange(date)
+
+regresores_base_USA1 <- regresores_base_USA1 %>%
+    filter(if_all(-date, ~ !is.na(.)))
+head(regresores_base_USA1)
+tail(regresores_base_USA1)
+
+PCE$date <- as.Date(PCE_U$date)
+regresores_base_USA1$date <- as.Date(regresores_base_USA1$date)
+
+PCE_i <- PCE_U %>%
+  filter(date %in% regresores_base_USA1$date)
+    nrow(PCE_i) == nrow(regresores_base_USA1)
+head(PCE_i)
+```
+#Construcción de la curva de Phillips - México
+** No es necesario correr esta parte para resolver el problema de Estados Unidos **
+```{r echo=FALSE}
+max_rezagos <- list(
+  inflacion = 12,
+  Energ = 4,
+  TC = 4,
+  Comm = 4,
+  GSCPI = 4,
+  SBC = 4
+)
+
+resultados_largo_plazo <- data.frame()
+genéricos_por_factor <- list(Energ = c(), TC = c(), SBC = c())
+
+regresores_vars <- names(regresores_base)
+expectativas_col <- regresores_vars[2]
+otras_vars <- regresores_vars[3:7]
+
+gen_names <- colnames(INPC_i)[-1]
+
+for (gen in gen_names) {
+  y <- INPC_i[, c("date", gen)]
+  colnames(y)[2] <- "inflacion_gen"
+  
+  df <- inner_join(y, regresores_base, by = "date") %>% arrange(date)
+  
+  for (i in 1:max_rezagos$inflacion) {
+    df[[paste0("inflacion_gen_lag", i)]] <- dplyr::lag(df$inflacion_gen, i)
+  }
+  
+  for (v in otras_vars) {
+    for (i in 1:max_rezagos[[v]]) {
+      df[[paste0(v, "_lag", i)]] <- dplyr::lag(df[[v]], i)
+    }
+  }
+
+  L <- max(suppressWarnings(as.integer(stringr::str_extract(names(df), "(?<=_lag)\\d+"))), na.rm = TRUE)
+  if (!is.finite(L)) L <- 0
+  model_cols <- c("inflacion_gen", grep("(_lag\\d+)$", names(df), value = TRUE))
+  if (nrow(df) > (L + 1)) {
+    df <- df %>% dplyr::slice((L + 1):dplyr::n()) %>% tidyr::drop_na(dplyr::all_of(model_cols))
+  } else {
+    next
+  }
+  if (nrow(df) == 0) next
+  
+  curva_phillips <- lm(inflacion_gen ~ . -date, data = df)
+  modelo_step <- step(curva_phillips, direction = "backward", trace = 0)
+  coefs <- coef(modelo_step)
+  beta_sum <- sum(coefs[grep("inflacion_gen_lag", names(coefs))], na.rm = TRUE)
+  
+  for (var in c("Energ", "TC", "SBC")) {
+    lag_coefs <- coefs[grep(paste0("^", var, "_lag"), names(coefs))]
+    lp <- sum(lag_coefs) / (1 - beta_sum)
+    
+    if (length(lag_coefs) > 0) {
+      R <- matrix(0, nrow = length(lag_coefs), ncol = length(coefs))
+      colnames(R) <- names(coefs)
+      for (i in 1:length(lag_coefs)) {
+        R[i, names(coefs) == names(lag_coefs)[i]] <- 1
+      }
+      
+      wald <- car::linearHypothesis(modelo_step, hypothesis.matrix = R, test = "F")
+      pval <- wald[2, "Pr(>F)"]
+      
+      if (!is.na(lp) && lp > 0 && pval < 0.05) {
+        resultados_largo_plazo <- rbind(resultados_largo_plazo, data.frame(
+          genérico = gen,
+          factor = var,
+          coef_largo_plazo = lp,
+          p_value = pval
+        ))
+        
+        genéricos_por_factor[[var]] <- c(genéricos_por_factor[[var]], gen)
+      }
+    }
+  }
+}
+resultados_largo_plazo
+```
+* SBC   : Salarios Base de Cotización de asegurados del IMSS
+* TC    : Variación anual del Tipo de cambio peso dólar (tasa de crecimiento anual)
+* Energ : Índice de Precios al Consumidor de Energéticos
+
+#Construcción de la curva de Phillips - Estados Unidos **PENDIENTE QUEDARME CON UNA CATEGORÍA DEL ÍNDICE DE PRECIOS DE ESTADOS UNIDOS.
+```{r echo=FALSE}
+PCE_i <- PCE_va
+PCE_i$date <- as.Date(PCE_i$date)
+regresores_base_USA1$date <- as.Date(regresores_base_USA1$date)
+
+max_rezagos <- list(
+  inflacion = 12,
+  CPIENGte = 4,
+  E = 4,
+  Comm = 4,
+  GSCPI = 4,
+  AETP = 4
+)
+
+resultados_largo_plazo_USA <- data.frame()
+genéricos_por_factor_USA <- list(CPIENGte = c(), E = c(), AETP = c())
+
+regresores_vars <- names(regresores_base_USA1)
+expectativas_col <- regresores_vars[2]
+otras_vars <- regresores_vars[3:7]
+
+gen_names <- colnames(PCE_i)[-1]
+
+for (gen in gen_names) {
+  cat("\nProcesando genérico:", gen, "\n")
+  
+  y <- PCE_i[, c("date", gen)]
+  colnames(y)[2] <- "inflacion_gen"
+  
+  df <- inner_join(y, regresores_base_USA1, by = "date") %>% arrange(date)
+  
+  for (i in 1:max_rezagos$inflacion) {
+    df[[paste0("inflacion_gen_lag", i)]] <- dplyr::lag(df$inflacion_gen, i)
+  }
+  
+  for (v in otras_vars) {
+    max_lag <- max_rezagos[[v]]
+    if (is.null(max_lag) || length(max_lag) == 0) {
+      warning(paste("No se encontró max_rezagos para:", v))
+      next
+    }
+    for (i in 1:max_lag) {
+      df[[paste0(v, "_lag", i)]] <- dplyr::lag(df[[v]], i)
+    }
+  }
+  
+  L <- max(suppressWarnings(as.integer(stringr::str_extract(names(df), "(?<=_lag)\\d+"))), na.rm = TRUE)
+  if (!is.finite(L)) L <- 0
+  
+  model_cols <- c("inflacion_gen", grep("(_lag\\d+)$", names(df), value = TRUE))
+  
+  if (nrow(df) > (L + 1)) {
+    df <- df %>% 
+      dplyr::slice((L + 1):dplyr::n()) %>% 
+      tidyr::drop_na(dplyr::all_of(model_cols))
+  } else {
+    cat("  Saltando: no hay suficientes observaciones después de rezagos\n")
+    next
+  }
+  
+  if (nrow(df) == 0) {
+    cat("  Saltando: dataset vacío después de limpieza\n")
+    next
+  }
+  
+  n_predictors <- length(model_cols) - 1
+  n_obs <- nrow(df)
+  
+  if (n_obs <= n_predictors + 5) {
+    cat("  Saltando: muy pocas observaciones (", n_obs, ") vs predictores (", n_predictors, ")\n")
+    next
+  }
+  
+  if (sd(df$inflacion_gen, na.rm = TRUE) < 1e-10) {
+    cat("  Saltando: varianza casi nula en inflacion_gen\n")
+    next
+  }
+  
+  curva_phillips <- tryCatch({
+    lm(inflacion_gen ~ . -date, data = df)
+  }, error = function(e) {
+    cat("  Error al ajustar modelo:", e$message, "\n")
+    return(NULL)
+  })
+  
+  if (is.null(curva_phillips)) next
+  if (is.infinite(AIC(curva_phillips))) {
+    cat("Saltando: AIC infinito (ajuste perfecto o problema numérico)\n")
+    next
+  }
+  
+  modelo_step <- tryCatch({
+    step(curva_phillips, direction = "backward", trace = 0)
+  }, error = function(e) {
+    cat("  Error en step():", e$message, "\n")
+    cat("  Usando modelo completo sin selección\n")
+    return(curva_phillips)
+  })
+  
+  if (is.null(modelo_step)) next
+  
+  coefs <- coef(modelo_step)
+  beta_sum <- sum(coefs[grep("inflacion_gen_lag", names(coefs))], na.rm = TRUE)
+  
+  if (abs(1 - beta_sum) < 1e-6) {
+    cat("  Saltando: beta_sum muy cercano a 1 (no estacionario)\n")
+    next
+  }
+
+  for (var in c("CPIENGte", "E", "AETP")) {
+    lag_coefs <- coefs[grep(paste0("^", var, "_lag"), names(coefs))]
+    
+    if (length(lag_coefs) == 0) next
+    
+    lp <- sum(lag_coefs) / (1 - beta_sum)
+    
+    R <- matrix(0, nrow = length(lag_coefs), ncol = length(coefs))
+    colnames(R) <- names(coefs)
+    for (i in 1:length(lag_coefs)) {
+      R[i, names(coefs) == names(lag_coefs)[i]] <- 1
+    }
+    
+    wald <- tryCatch({
+      car::linearHypothesis(modelo_step, hypothesis.matrix = R, test = "F")
+    })
+    
+    if (is.null(wald)) next
+    
+    pval <- wald[2, "Pr(>F)"]
+    
+    if (!is.na(lp) && !is.infinite(lp) && lp > 0 && pval < 0.05) {
+      var_nombre <- case_when(
+        var == "CPIENGte" ~ "CPIENGte",
+        var == "AETP" ~ "AETP",
+        TRUE ~ var
+      )
+      
+      resultados_largo_plazo_USA <- rbind(resultados_largo_plazo_USA, data.frame(
+        genérico = gen,
+        factor = var_nombre,
+        coef_largo_plazo = lp,
+        p_value = pval,
+        stringsAsFactors = FALSE
+      ))
+      
+      genéricos_por_factor_USA[[var_nombre]] <- c(genéricos_por_factor_USA[[var_nombre]], gen)
+      
+      cat("  ✓", var_nombre, "significativo: LP =", round(lp, 4), ", p =", round(pval, 4), "\n")
+    }
+  }
+}
+
+cat("\n=== Resultados Finales ===\n")
+print(resultados_largo_plazo_USA)
+```
+ * AETP: Average Earnings total population
+ * CPIENGte: Consumer Price Index for All Urban Consumers: Energy in U.S. City Average
+ * E: Real effective exchange rate, United States / Broad basket
+
+## Tabla de resultados - Estados Unidos
+* En este paso se ordenan los resultados para después descargarlos a excel y construir el índice de precios de cada agregado del índice de precios. Este paso pemite después importar las categorías ordenadas en los subíndices correspondientes para construir la gráfica en R. Hasta este punto todo funciona.
+
+ Genérico / Factor / Claisificación_PCE
+```{r}
+todos_gen_USA <- colnames(PCE_i)[-1]
+gen_choques_USA <- unique(unlist(genéricos_por_factor_USA))
+genéricos_por_factor_USA$Fundamental <- setdiff(todos_gen_USA, gen_choques_USA)
+
+clasificacion_completa_USA <- dplyr::bind_rows(lapply(names(genéricos_por_factor_USA), function(fac) {
+  gens <- genéricos_por_factor_USA[[fac]]
+  if (length(gens) == 0) return(NULL)
+  data.frame(genérico = gens, factor = fac, stringsAsFactors = FALSE)
+}))
+
+factor_order <- c("AETP","E","CPIENGte","Fundamental")
+
+lista_genericos_ordenada <- tibble::tibble(genérico = colnames(PCE_i)[-1]) %>%
+  dplyr::left_join(clasificacion_completa_USA, by = "genérico", relationship = "many-to-many") %>%
+  dplyr::mutate(factor = factor(factor, levels = factor_order, ordered = TRUE)) %>%
+  dplyr::arrange(factor, `genérico`) %>%
+  dplyr::select(`genérico`, factor)
+
+lista_genericos_ordenada
+```
+## Obtener ponderadores del PCE para Estados Unidos 
+
+## Dividir por categorías
+ - Este código identifica el nivel de cada producto dentro de las categorías del índice de precios al consumidor para construir los ponderadores sin repeticiones por medio de asignar cada categoría por el número de espacios como lo hace la BEA
+ - Divide y categoriza niveles de desagregación del índice de precios
+```{r echo=FALSE}
+leer_hoja <- function(sheet_name, range = NULL) {
+  read_excel("../data/raw/inflation_supply_factors.xlsx",
+             sheet = sheet_name,
+             col_names = TRUE,
+             col_types = NULL,
+             na = c("", "N/E", "NA"),
+             trim_ws = FALSE,
+             range = range)
+}
+sheets <- list(
+  list(name = "Table 2.4.4U_PCE", range = NULL))
+
+sheets_data <- list()
+for (sheet in sheets) {
+  sheets_data[[sheet$name]] <- leer_hoja(sheet$name, range = sheet$range)
+}
+
+PCE_U1 <- sheets_data[["Table 2.4.4U_PCE"]]
+
+nombres_columnas <- names(PCE_U1)
+nombres_columnas <- nombres_columnas[nombres_columnas != "date"]
+contar_nivel <- function(nombre) {
+  espacios <- nchar(nombre) - nchar(trimws(nombre, which = "left"))
+  return(espacios)
+}
+
+niveles <- sapply(nombres_columnas, contar_nivel, USE.NAMES = FALSE)
+
+df_jerarquia <- data.frame(
+  nombre_producto = nombres_columnas,
+  nombre_limpio = trimws(nombres_columnas),
+  nivel = niveles,
+  stringsAsFactors = FALSE
+)
+
+df_jerarquia <- df_jerarquia %>%
+  mutate(
+    categoria_nivel = case_when(
+      nivel == 0 ~ "NIVEL_0",
+      nivel <= 4 ~ "NIVEL_1",
+      nivel <= 8 ~ "NIVEL_2",
+      nivel <= 12 ~ "NIVEL_3",
+      nivel <= 16 ~ "NIVEL_4",
+      nivel <= 20 ~ "NIVEL_5",
+      TRUE ~ "NIVEL_5_DETALLE_MÁXIMO"
+    )
+  )
+
+print(df_jerarquia)
+table(df_jerarquia$categoria_nivel)
+
+cat("ejmplos nivel")
+for (niv in unique(df_jerarquia$categoria_nivel)) {
+  cat(sprintf("\n%s:\n", niv))
+  ejemplos <- df_jerarquia %>% 
+    filter(categoria_nivel == niv) %>% 
+    slice_head(n = 3)
+  print(ejemplos[, c("nombre_limpio", "nivel")])
+}
+nombres_nivel5 <- df_jerarquia %>%
+  filter(categoria_nivel == "NIVEL_5") %>%
+  pull(nombre_limpio)
+nombres_nivel5
+
+nombres_nivel4 <- df_jerarquia %>%
+  filter(categoria_nivel == "NIVEL_4") %>%
+  pull(nombre_limpio)
+
+nombres_nivel4
+nombres_nivel5
+```    
+
+# Insumos del índice de Precios PCE
+Tabla 2.4.4U  Price Indexes for Personal Consumption Expenditures by Type of Product, deflactor implícito
+Tabla 2.4.5U. Personal Consumption Expenditures by Type of Product, PCE en dólares corrientes
+
+# Procedimiento
+• Primer paso para calcular los ponderadores implícitos como lo hace la BEA
+Este código: 
+  - Toma la tabla 2.4.5U (PCE nominal).
+  - Convierte a formato largo y limpia los datos.
+  - Calcula los ponderadores si_t
+  - Convierte a numérico, pasa de formato ancho a largo y calcula, para cada mes, el peso de gasto de cada producto sobre el total del PCE. Entrega una lista de “leaf items” y una tabla larga con los pesos S_i,t que suman 1 por fecha.
+si_t  = gasto nominal del producto i sobre el gasto total en t
+	•	Estos i,t  son participaciones de gasto y varían cada periodo.
+  - Hasta aquí, se producen lo que la BEA usa como inputs de ponderación para su índice Fisher.
+  - Resultados actuales replican la etapa de ponderadores móviles (participaciones de gasto),pero aún no la etapa de encadenamiento del índice de precios.
+  
+```{r echo=FALSE}
+#tail(PCE_U) #Table 2.4.4U deflactor implícito
+#tail(PCE)   #Table 2.4.5U PCE en dólares corrientes
+ 
+pce_nom_245 <- PCE       # 2.4.5U (nominal, USD SAAR)
+pce_prc_244 <- PCE_U     # 2.4.4U (índice de precios) – no se usa en este paso
+
+#limpieza de datos
+clean_wide_numeric <- function(df){
+  df %>%
+    dplyr::mutate(date = as.Date(date)) %>%
+    dplyr::mutate(dplyr::across(-date, ~ suppressWarnings(readr::parse_number(as.character(.)))))
+}
+drop_all_na_cols <- function(df){
+  keep_cols <- vapply(df, function(x) !all(is.na(x)), logical(1))
+  df[, keep_cols, drop = FALSE]
+}
+pce_nom_245 <- pce_nom_245 %>% clean_wide_numeric() %>% drop_all_na_cols()
+
+# Paso 1: lista única de genéricos (opcional: excluir agregados/subtotales)
+todos_genericos <- colnames(pce_nom_245)[-1]
+leaf_genericos <- todos_genericos
+
+# Paso 2: largo solo con leaf items (sin repeticiones)
+nom_long <- pce_nom_245 %>%
+  dplyr::select(date, dplyr::all_of(leaf_genericos)) %>%
+  tidyr::pivot_longer(-date, names_to = "generico", values_to = "nominal")
+
+# Paso 3: ponderador por genérico sobre el TOTAL del PCE (suma sobre todos los leaf items)
+ponderadores_generico_total <- nom_long %>%
+  dplyr::group_by(date) %>%
+  dplyr::mutate(s_total = nominal / sum(nominal, na.rm = TRUE)) %>%
+  dplyr::ungroup() %>%
+  dplyr::arrange(date, generico)
+
+# Salidas principales
+leaf_genericos
+ponderadores_generico_total
+```
+
+## Procedimiento de cálculo del índice de Fisher utilizado por la BEA.
+ Utiliza Fisher porque es un índice superlativo, lo que significa que bajo funciones de utilidad razonables (CES, translog), aproxima el verdadero índice de costo de vida mejor que cualquier índice de fórmula fija.
+
+• Primero: Limpieza de datos para evitar soble conteo de los datos
+ - Excluye las categorías de los índices de precios cuya desagregación se repite en todas las categorías para obtener el peso equivalente al agregado general del INPC.
+ - Ajusta el cálculo del índice para que el año base de las series sea 2017.
+ 
+• Segundo: Calcula el índice ponderado de las categorías del PCE a partir de las participaciones de gasto 
+  - L = Índice Laspeyres (cambio mensual con ponderadores viejos)
+  - P = Índice Paasche (cambio mensual con ponderadores nuevos)
+  - F = Índice Fisher (media geométrica de L y P)
+
+**Índice Laspeyres (L):**
+- Fórmula: L_t = Σ [s_{i,t-1} × R_{i,t}]
+- Interpretación: Mide cuánto más caro sería comprar la canasta del mes pasado a 
+  los precios actuales.
+- Sesgo: Tiende a sobreestimar la inflación (ignora sustitución de consumidores 
+  hacia productos más baratos).
+Sirve para calcular la fluctuación de los precios de un mes respecto al mes previo "si los consumidores compraran exactamente lo mismo que el mes pasado, ¿cuánto más pagarían este mes?"
+
+**Índice Paasche (P):**
+- Fórmula: P_t = 1 / Σ [s_{i,t} × (1/R_{i,t})]
+- Interpretación: Mide cuánto más caro es comprar la canasta actual vs. comprarla 
+  a precios del mes pasado.
+- Sesgo: Tiende a subestimar la inflación (sobrepondera productos que subieron menos).
+calcula con base en los patrones de consumo del mes en curso, ¿Qué tan caro es comprar ahora vs. el mes pasado?
+
+**Índice Fisher (F):**
+- Fórmula: F_t = √(L_t × P_t)
+- Interpretación: Media geométrica que elimina sesgos opuestos de L y P, 
+  proporcionando el mejor estimado del verdadero cambio en el costo de vida.
+- Propiedad: P_t ≤ F_t ≤ L_t (Fisher siempre está entre ambos extremos).
+¿Cuál es el cambio verdadero del costo de vida?
+
+• Tercero: Devuelve la tabla para visualizar el índice de precios encadenado, primero como año base el inicio de la serie de datos y después como el índice de precios que tienen como año base 2017 = 100
+
+Para el encadenamiento del índice
+El índice se encadena multiplicando sucesivamente los factores Fisher:
+- Período inicial: Index_1 = 100
+- Períodos subsecuentes: Index_t = Index_{t-1} × F_t
+- Forma general: Index_t = 100 × ∏_{k=2}^{t} F_k
+
+Este proceso evita el sesgo de sustitución de los índices de base fija y permite que los ponderadores se actualicen cada período.
+
+- Calcula el promedio del índice encadenado durante todo 2017
+- Reescala toda la serie para que este promedio sea exactamente 100
+- Factor de rebase = 100 / Promedio_2017
+- Índice rebasado = Índice original × Factor de rebase
+
+Este rebase sigue el estándar de la BEA, que usa 2017 como año de referencia para 
+todas sus series de precios PCE.
+
+1. **fisher_steps**: Tabla con L, P y F por fecha (cambios mensuales)
+2. **fisher_index**: Serie temporal del índice Fisher encadenado con base 2017=100
+
+Procedimiento elaborado con base en:
+U.S. Bureau of Economic Analysis (2023). "Chapter 4: Estimating Methods." NIPA Handbook: Concepts and Methods of the U.S. National Income and Product Accounts, p. 4-18. https://www.bea.gov/resources/methodologies/nipa-handbook/pdf/chapter-04.pdf
+```{r echo=FALSE}
+pce_nom_245 <- PCE
+pce_prc_244 <- PCE_U
+
+clean_wide_numeric <- function(df){
+  df %>%
+    dplyr::mutate(date = as.Date(date)) %>%
+    dplyr::mutate(dplyr::across(-date, ~ suppressWarnings(readr::parse_number(as.character(.)))))
+}
+drop_all_na_cols <- function(df){
+  keep_cols <- vapply(df, function(x) !all(is.na(x)), logical(1))
+  df[, keep_cols, drop = FALSE]
+}
+pce_nom_245 <- pce_nom_245 %>% clean_wide_numeric() %>% drop_all_na_cols()
+pce_prc_244 <- pce_prc_244 %>% clean_wide_numeric() %>% drop_all_na_cols()
+
+# 1) Lista única de productos ( excluye subtotales con desagregación que no se repite en todas las categorías)
+todos_genericos <- intersect(colnames(pce_nom_245)[-1], colnames(pce_prc_244)[-1])
+
+# Excluir los nombres contenidos en nombres_nivel5
+aggregados <- nombres_nivel5
+
+leaf_genericos <- setdiff(todos_genericos, aggregados)
+# 2) Shares por producto sobre el TOTAL del PCE (no por categoría)
+nom_long <- pce_nom_245 %>%
+  dplyr::select(date, dplyr::all_of(leaf_genericos)) %>%
+  tidyr::pivot_longer(-date, names_to = "generico", values_to = "nominal")
+
+shares <- nom_long %>%
+  dplyr::group_by(date) %>%
+  dplyr::mutate(s_t = nominal / sum(nominal, na.rm = TRUE)) %>%
+  dplyr::ungroup() %>%
+  dplyr::group_by(generico) %>%
+  dplyr::arrange(date, .by_group = TRUE) %>%
+  dplyr::mutate(s_t_1 = dplyr::lag(s_t)) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(date, generico, s_t, s_t_1)
+
+# 3) Relativos de precios por producto: R_i = p_{i,t} / p_{i,t-1}
+prc_long <- pce_prc_244 %>%
+  dplyr::select(date, dplyr::all_of(leaf_genericos)) %>%
+  tidyr::pivot_longer(-date, names_to = "generico", values_to = "p_index") %>%
+  dplyr::group_by(generico) %>%
+  dplyr::arrange(date, .by_group = TRUE) %>%
+  dplyr::mutate(R = p_index / dplyr::lag(p_index)) %>%
+  dplyr::ungroup()
+
+# 4) Juntar shares y relativos, y calcular L, P, F por fecha
+panel <- prc_long %>%
+  dplyr::inner_join(shares, by = c("date","generico"))
+
+fisher_steps <- panel %>%
+  dplyr::group_by(date) %>%
+  dplyr::summarise(
+    L = sum(s_t_1 * R, na.rm = TRUE),
+    P = 1 / sum(s_t * (1 / R), na.rm = TRUE),
+    F = sqrt(L * P),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(date)
+
+# 5) Encadenar el Fisher y rebasar a 2017 = 100
+fisher_index <- fisher_steps %>%
+  dplyr::mutate(F = dplyr::if_else(is.finite(F) & F > 0, F, NA_real_)) %>%
+  dplyr::mutate(
+    Index_Fisher = {
+      z <- rep(NA_real_, n())
+      start <- which(!is.na(F))[1]
+      if (is.finite(start)) {
+        z[start] <- 100
+        if (start < n()) {
+          for (k in (start+1):n()) {
+            z[k] <- z[k-1] * (ifelse(is.na(F[k]), 1, F[k]))
+          }
+        }
+      }
+      z
+    }
+  )
+# Rebase BEA: promedio de 2017 = 100 (frecuencia mensual)
+escala_2017 <- fisher_index %>%
+  dplyr::filter(lubridate::year(date) == 2017) %>%
+  dplyr::summarise(m = mean(Index_Fisher, na.rm = TRUE)) %>%
+  dplyr::pull(m)
+
+fisher_index <- fisher_index %>%
+  dplyr::mutate(Index_Fisher_2017 = Index_Fisher * (100 / escala_2017))
+
+fisher_steps # -> L, P, F por fecha (cambios)
+fisher_index # -> Índice Fisher encadenado (base 100 en la primera fecha)
+```
+
+## calcula, para cada producto i y fecha t el cociente entre el gasto nominal del producto entre el gasto total nominal del PCE en ese mes.= s_i,t
+- Estos son los pesos implícitos de gasto que la BEA usa como insumo para el índice Fisher encadenado (y para sus índices encadenados de componentes)
+- Este paso asegura que la suma de todos los productos de la hoja sumen exactamente el gasto total consistente con la metodología utilizada por la BEA de Estados Unidos.
+
+```{r echo=FALSE}
+# Usa el mismo universo 'leaf_genericos' los genéricos necesarios para el análisis y la tabla nominal 2.4.5U ya limpia
+nom_long <- pce_nom_245 %>%
+  dplyr::select(date, dplyr::all_of(leaf_genericos)) %>%
+  tidyr::pivot_longer(-date, names_to = "generico", values_to = "nominal")
+
+# Ponderador del producto i en t: s_{i,t} = nominal_i,t / sum_j nominal_j,t
+weights_monthly <- nom_long %>%
+  dplyr::group_by(date) %>%
+  dplyr::mutate(weight = nominal / sum(nominal, na.rm = TRUE)) %>%
+  dplyr::ungroup() %>%
+  dplyr::arrange(date, generico)
+
+# Chequeo: por fecha, la suma debe ser ≈ 1
+weights_monthly %>%
+  dplyr::group_by(date) %>%
+  dplyr::summarise(suma = sum(weight, na.rm = TRUE)) %>%
+  dplyr::arrange(date)
+```
+## Construir índice de precios de cada categoría sin repeticiones
+ - Con base en la metodología implementada por la BEA toma los ponderadores previamente calculados (participaciones de gasto)
+ - Toma el data frame "lista_genericos_ordenada" para armar el índice de precios al consumidor de Estados Unidos.
+ - Calcula la variación de precios mensual por producto como el cambio logarítmico entre el mes actual y el anterior.
+ - Cruza productos con su categoría para saber qué variación de precio contribuye a cada grupo.
+ - Re-normaliza los ponderadores dentro de cada categoría y mes para que los pesos de los productos del grupo sumen 1 en esa fecha (evita doble conteo y asegura coherencia intragrupo).
+ - Construye pesos simétricos por producto y categoría promediando el peso del mes actual y el del mes previo (esquema Törnqvist).
+ - Agrega las variaciones de precios a nivel categoría: suma, para cada mes, la variación de cada producto multiplicada por su peso simétrico (Törnqvist).
+ - Encadena en el tiempo las variaciones para obtener el nivel del índice de cada categoría (serie mensual).
+ - Empata los índices a 2017 = 100 ajustando cada serie para que el promedio mensual de 2017 sea 100 (convención BEA).
+```{r echo=FALSE}
+categorias_validas <- c("AETP","E","CPIENGte","Fundamental")
+
+df_map <- lista_genericos_ordenada %>%
+  dplyr::transmute(
+    generico  = as.character(`genérico`),
+    categoria = as.character(factor)
+  ) %>%
+  dplyr::filter(
+    !is.na(generico), generico != "",
+    !is.na(categoria), categoria != "",
+    categoria %in% categorias_validas
+  ) %>%
+  dplyr::distinct(categoria, generico, .keep_all = TRUE) %>%
+  dplyr::mutate(categoria = factor(categoria, levels = categorias_validas, ordered = TRUE))
+
+cols_needed <- c("date", intersect(names(pce_prc_244), unique(df_map$generico)))
+stopifnot("date" %in% names(pce_prc_244), length(cols_needed) >= 2)
+
+prc_long <- pce_prc_244 %>%
+  tibble::as_tibble() %>%
+  dplyr::select(dplyr::all_of(cols_needed)) %>%
+  tidyr::pivot_longer(-date, names_to = "generico", values_to = "p_index") %>%
+  dplyr::group_by(generico) %>%
+  dplyr::arrange(date, .by_group = TRUE) %>%
+  dplyr::mutate(dlnP = log(p_index) - log(dplyr::lag(p_index))) %>%
+  dplyr::ungroup()
+
+w_cat <- weights_monthly %>%
+  tibble::as_tibble() %>%
+  dplyr::select(date, generico, weight) %>%
+  dplyr::inner_join(df_map, by = "generico") %>%
+  dplyr::group_by(date, categoria) %>%
+  dplyr::mutate(w_cat = weight / sum(weight, na.rm = TRUE)) %>%
+  dplyr::ungroup() %>%
+  dplyr::group_by(generico, categoria) %>%
+  dplyr::arrange(date, .by_group = TRUE) %>%
+  dplyr::mutate(w_cat_lag = dplyr::lag(w_cat)) %>%
+  dplyr::ungroup() %>%
+  dplyr::select(date, generico, categoria, w_cat, w_cat_lag)
+
+panel_cat <- prc_long %>%
+  dplyr::inner_join(df_map, by = "generico") %>%
+  dplyr::inner_join(w_cat,  by = c("date","generico","categoria"))
+
+tornq_cat <- panel_cat %>%
+  dplyr::group_by(date, categoria) %>%
+  dplyr::summarise(
+    dlnP_cat = sum(0.5 * (w_cat + w_cat_lag) * dlnP, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::arrange(categoria, date)
+
+indices_cat <- tornq_cat %>%
+  dplyr::group_by(categoria) %>%
+  dplyr::mutate(
+    lnP     = cumsum(tidyr::replace_na(dlnP_cat, 0)),
+    idx_tmp = 100 * exp(lnP - dplyr::first(lnP))
+  ) %>%
+  dplyr::ungroup()
+
+escala <- indices_cat %>%
+  dplyr::filter(lubridate::year(date) == 2017) %>%
+  dplyr::group_by(categoria) %>%
+  dplyr::summarise(m = mean(idx_tmp, na.rm = TRUE), .groups = "drop")
+
+indices_cat <- indices_cat %>%
+  dplyr::left_join(escala, by = "categoria") %>%
+  dplyr::mutate(idx_2017 = idx_tmp * (100 / m)) %>%
+  dplyr::select(date, categoria, idx_2017) %>%
+  dplyr::arrange(categoria, date)
+
+indices_cat_wide <- indices_cat %>%
+  dplyr::mutate(categoria = factor(as.character(categoria), levels = categorias_validas, ordered = TRUE)) %>%
+  dplyr::arrange(date, categoria) %>%
+  tidyr::pivot_wider(names_from = categoria, values_from = idx_2017) %>%
+  dplyr::arrange(date)
+
+indices_cat      # largo: date / categoria / idx_2017 (2017 = 100)
+indices_cat_wide # ancho: date / AETP / E / CPIENGte / Fundamental
+```
+
+## Chunk para comprobar índice agregado equivalente al agregado del PCE
+```{r}
+
+```
+
+## Aquí acaba el problema. Parcialmente compatible con la metodología de la BEA
+
+** Saltar proceso.**
+## Tabla de resultados - México
+Genérico / Factor / Claisificación_INPC / Ponderador_INPC 
+```{r echo=FALSE}
+todos_gen <- colnames(INPC_i)[-1]
+gen_choques <- unique(unlist(genéricos_por_factor))
+genéricos_por_factor$Fundamental <- setdiff(todos_gen, gen_choques)
+clasificacion_completa <- do.call(rbind, lapply(names(genéricos_por_factor), function(fac) {
+  gen_list <- genéricos_por_factor[[fac]]
+  if (length(gen_list) > 0) {
+    data.frame(
+      genérico = gen_list,
+      factor = rep(fac, length(gen_list)),
+      stringsAsFactors = FALSE
+    )
+  }
+}))
+
+clasificacion_completa <- dplyr::bind_rows(lapply(names(genéricos_por_factor), function(fac) {
+  gens <- genéricos_por_factor[[fac]]
+  if (length(gens) == 0) return(NULL)
+  data.frame(genérico = gens, factor = fac, stringsAsFactors = FALSE)
+})) |>
+  dplyr::left_join(base_ponderadores, by = "genérico") |>
+  dplyr::mutate(categoria_INPC = categoria_map[categoria]) |>
+  dplyr::select(genérico, factor, categoria_INPC, ponderador)
+```
+
+** Saltar proceso. **
+#Exportar resultados México y Estados Unidos
+  ## Falta agregar hoja de cálculo para Estados Unidos
+```{r}
+write_xlsx(
+  clasificacion_completa,
+  path = "../results/clasificacion_completa_genericos.xlsx"
+)
+```
+
+```{r}
+write_xlsx(resultados_largo_plazo_USA,
+  path = "../results/resultados_largo_plazo_usa.xlsx"
+)
+```
+## Construir indicador - México
+```{r}
+nombres_genéricos <- colnames(INPC_sa)[-1]
+Wi_sa <- as.numeric(unlist(INPC_sa[2, -1]))
+names(Wi_sa) <- nombres_genéricos
+#Wi_sa <- Wi_sa / 100
+
+construir_indicador <- function(genéricos, INPC_i, ponderadores, nombre_factor) {
+  base <- INPC_i[, c("date", genéricos)]
+  pesos <- ponderadores[genéricos]
+  pesos <- pesos / sum(pesos)
+  valor <- as.numeric(as.matrix(base[, -1]) %*% as.numeric(pesos))
+  indicador <- data.frame(date = base$date, valor = valor)
+  colnames(indicador)[2] <- nombre_factor
+  return(indicador)
+}
+
+indicadores <- list()
+for (f in names(genéricos_por_factor)) {
+  indicadores[[f]] <- construir_indicador(genéricos_por_factor[[f]], INPC_i, Wi_sa, f)
+}
+```
+## Construir indicador - Estados Unidos **PENDIENTE PROGRAMAR** 
+# Falta proceso de obtener los pesos de cada agregado de precios que corresponden a 
+  * Salarios nominales
+  * Tipo de cambio
+  * índice de precios al consumidor de la categoría de energéticos
+```{r}
+#Exportar hoja de cálculo de la tabla del índice de precios por producto *PENDIENTE LIMPIAR LA BASE DE DATOS DEL PCE EN EXCEL*
+construir_indicador <- function(genéricos, PCE_i, nombre_factor) {
+  base_USA <- PCE_i[, c("date", genéricos)]
+  indicador_USA <- data.frame(date = base_USA$date, valor = valor)
+  colnames(indicador_USA)[2] <- nombre_factor
+  return(indicador_USA)
+}
+indicadores <- list()
+for (f in names(genéricos_por_factor_USA)) {
+  indicadores[[f]] <- construir_indicador(genéricos_por_factor_USA[[f]], PCE_i, f)
+}
+```
+## Gráficos de resultados
+
+  # México
+```{r}
+inflacion_subyacente <- construir_indicador(colnames(INPC_i)[-1], INPC_i, Wi_sa, "Subyacente")
+
+todos_gen <- colnames(INPC_i)[-1]
+gen_choques <- unique(unlist(genéricos_por_factor))
+gen_fundamental <- setdiff(todos_gen, gen_choques)
+indicador_fundamental <- construir_indicador(gen_fundamental, INPC_i, Wi_sa, "Fundamental")
+
+graf1 <- indicadores$SBC %>%
+  inner_join(indicadores$Energ, by = "date") %>%
+  inner_join(indicadores$TC, by = "date") %>%
+  inner_join(inflacion_subyacente, by = "date") %>%
+  inner_join(indicador_fundamental, by = "date")
+
+colnames(graf1) <- c("date", "Salarios", "Energéticos", "Tipo de Cambio", "Inflación Subyacente", "Fundamental")
+graf1$date <- as.Date(graf1$date)
+
+df_plot <- graf1 %>%
+  pivot_longer(-date, names_to = "Indicador", values_to = "Valor")
+
+df_covid <- df_plot %>%
+  filter(date >= as.Date("2019-01-01") & date <= as.Date("2024-12-31"))
+
+df_todo <- df_plot
+
+ggplot(df_covid, aes(x = date, y = Valor, group = Indicador)) +
+  geom_line(data = filter(df_covid, Indicador != "Inflación Subyacente"),
+            aes(color = Indicador), size = 0.5) +
+  geom_line(data = filter(df_covid, Indicador == "Inflación Subyacente"),
+            aes(color = Indicador), size = 0.6) +
+  geom_point(data = filter(df_covid, Indicador == "Inflación Subyacente"),
+             aes(color = Indicador), shape = 18, size = 1.5) +
+  scale_color_manual(values = c(
+    "Inflación Subyacente" = "black",
+    "Salarios" = "#C5123B",
+    "Energéticos" = "#FFBB33",
+    "Tipo de Cambio" = "#12C53B",
+    "Fundamental" = "#3399FF"
+  )) +
+  scale_x_date(
+    breaks = seq(min(df_covid$date), max(df_covid$date), by = "6 months"),
+    labels = function(x) paste0(year(x), "-Q", quarter(x))
+  ) +
+  labs(
+    title = "Indicadores Más Relacionados a Choques de Oferta e Inflación Subyacente (Etapa COVID)",
+    subtitle = "Variación anual en por ciento s.a.",
+    x = "", y = "", color = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 11.5, face = "bold"),
+    plot.subtitle = element_text(size = 9),
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = c(0.02, 0.98),
+    legend.justification = c(0, 1),
+    legend.background = element_rect(fill = alpha('white', 0.2), color = NA),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8)
+  )
+
+ggplot(df_todo, aes(x = date, y = Valor, group = Indicador)) +
+
+  geom_line(data = filter(df_todo, Indicador != "Inflación Subyacente"),
+            aes(color = Indicador), size = 0.5) +
+  geom_line(data = filter(df_todo, Indicador == "Inflación Subyacente"),
+            aes(color = Indicador), size = 0.6) +
+  
+  scale_color_manual(values = c(
+    "Inflación Subyacente" = "black",
+    "Salarios" = "#C5123B",
+    "Energéticos" = "#FFBB33",
+    "Tipo de Cambio" = "#12C53B",
+    "Fundamental" = "#3399FF"
+  )) +
+  scale_x_date(
+    breaks = seq(min(df_todo$date), max(df_todo$date), by = "12 months"),
+    labels = function(x) paste0(year(x))
+  ) +
+  labs(
+    title = "Indicadores Más Relacionados a Choques de Oferta e Inflación Subyacente Observada",
+    subtitle = "Variación anual en por ciento s.a.",
+    x = "", y = "", color = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(size = 11.5, face = "bold"),
+    plot.subtitle = element_text(size = 9),
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = c(0.02, 0.98),
+    legend.justification = c(0, 1),
+    legend.background = element_rect(fill = alpha('white', 0.2), color = NA),
+    legend.title = element_blank(),
+    legend.text = element_text(size = 8)
+  )
+
+```
+##Cuadro 1. Matriz
+  #Exportar lista con clasificaciones por objeto de gasto del INPC
+```{r}
+leer_hoja <- function(sheet_name, range = NULL) 
+{
+  read_excel("../data/raw/classification.xlsx",
+             sheet = sheet_name,
+             col_names = TRUE,
+             col_types = NULL,
+             na = c("", "N/E", "NA"),
+             trim_ws = TRUE,
+             range = range)
+}
+sheets <- list(
+  list(name = "Mercancías no alimenticias", range = NULL),
+  list(name = "Alimentos, bebidas y tabaco", range = NULL),
+  list(name = "Educación (Colegiaturas)", range = NULL),
+  list(name = "Vivienda", range = NULL),
+  list(name = "Otros servicios", range = NULL))
+sheets_data <- list()
+for (sheet in sheets)
+{
+  sheets_data[[sheet$name]] <- leer_hoja(sheet$name, range = sheet$range)
+}
+
+MNA <- sheets_data[["Mercancías no alimenticias"]]
+ABT <- sheets_data[["Alimentos, bebidas y tabaco"]]
+EC <- sheets_data[["Educación (Colegiaturas)"]]
+VV <- sheets_data[["Vivienda"]]
+OS <- sheets_data[["Otros servicios"]]
+
+head(EC)
+```
+##Cuadro 1. Matriz - Estados Unidos ** Composiciones por factores de inflación más asociados a factores de Oferta Estados Unidos
+  #Exportar lista con clasificaciones por objeto de gasto del PCE
+```{r}
+
+# Durable goods
+MV <- sheets_data[["Motor_vehicles"]]
+Furn <- sheets_data[["furnishing"]]
+Recr <- sheets_data[["Recreational"]]
+OD <- sheets_data[["Other_durable"]]
+
+# Non durable goods
+FB <- sheets_data[["Food_and_Beverages"]]
+Cloth <- sheets_data[["Clothing"]]
+Gas <- sheets_data[["Gasoline"]]
+Hous <- sheets_data[["Housing"]]
+ODG <- sheets_data[["Other_nondurable_goods"]]
+
+# Services
+HC <- sheets_data[["Health_care"]]
+Tran <- sheets_data[["Transportation"]]
+RS <- sheets_data[["Recreation_services"]]
+FS <- sheets_data[["Food_services"]]
+ES <- sheets_data[["Educational"]]
+Comm <- sheets_data[["Communication"]]
+PS <- sheets_data[["Professional"]]
+PC <- sheets_data[["Personal_care"]]
+SS <- sheets_data[["Social_service"]]
+HM <- sheets_data[["Household_maintenance"]]
+NFT <- sheets_data[["Net_foreign_travel"]]
+GONPI <- sheets_data[["Gross_output"]]
+LR <- sheets_data[["Less_receipts"]]
+```
+#Construir matriz de doble entrada INPC general = 100
+```{r}
+base_ponderadores <- dplyr::bind_rows(
+  data.frame(genérico = MNA$Genericos, ponderador = MNA$`Ponderador original`, categoria = "MNA"),
+  data.frame(genérico = ABT$Genericos, ponderador = ABT$`Ponderador original`, categoria = "ABT"),
+  data.frame(genérico = EC$Genericos, ponderador = EC$`Ponderador original`, categoria = "EC"),
+  data.frame(genérico = VV$Genericos, ponderador = VV$`Ponderador original`, categoria = "VV"),
+  data.frame(genérico = OS$Genericos, ponderador = OS$`Ponderador original`, categoria = "OS")
+)
+
+categoria_map <- c(
+  "ABT" = "Alimentos, Bebidas y Tabaco",
+  "MNA" = "Mercancías no alimenticias",
+  "VV"  = "Vivienda",
+  "EC"  = "Educación (Colegiaturas)",
+  "OS"  = "Otros servicios"
+)
+
+df_completo <- left_join(resultados_largo_plazo, base_ponderadores, by = "genérico") %>%
+  mutate(categoria_INPC = categoria_map[categoria])
+
+tabla_resumen <- df_completo %>%
+  group_by(categoria_INPC, factor) %>%
+  summarise(suma_ponderadores = sum(ponderador, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(names_from = factor, values_from = suma_ponderadores, values_fill = 0)
+
+todos_gen <- colnames(INPC_i)[-1]
+gen_choques <- unique(unlist(genéricos_por_factor))
+gen_fundamental <- setdiff(todos_gen, gen_choques)
+
+fundamentales_clasificados <- base_ponderadores %>%
+  filter(genérico %in% gen_fundamental) %>%
+  mutate(categoria_INPC = categoria_map[categoria])
+
+columna_fundamental <- fundamentales_clasificados %>%
+  group_by(categoria_INPC) %>%
+  summarise(`Subyacente Fundamental` = sum(ponderador, na.rm = TRUE), .groups = "drop")
+
+matriz_final <- tabla_resumen %>%
+  left_join(columna_fundamental, by = "categoria_INPC") %>%
+  mutate(`Subyacente Fundamental` = replace_na(`Subyacente Fundamental`, 0)) %>%
+  mutate(Subyacente = rowSums(across(c(Energ, SBC, TC, `Subyacente Fundamental`)), na.rm = TRUE))
+
+orden_deseado <- c(
+  "Mercancías no alimenticias",
+  "Alimentos, Bebidas y Tabaco",
+  "Educación (Colegiaturas)",
+  "Otros servicios",
+  "Vivienda"
+)
+
+matriz_final <- matriz_final %>%
+  mutate(categoria_INPC = factor(categoria_INPC, levels = orden_deseado)) %>%
+  arrange(categoria_INPC)
+
+print(matriz_final)
+```
+
+```{r, results='asis'}
+categoria_map <- c(
+  "MNA" = "  Mercancías no alimenticias",
+  "ABT" = "  Alimentos, Bebidas y Tabaco",
+  "EC"  = "  Educación (Colegiaturas)",
+  "OS"  = "  Otros servicios",
+  "VV"  = "  Vivienda"
+)
+
+lista_categorias <- list(
+  MNA = MNA,
+  ABT = ABT,
+  EC  = EC,
+  OS  = OS,
+  VV  = VV
+)
+
+cuadro_2_expandido <- purrr::imap_dfr(lista_categorias, function(df, cod_cat) {
+  nombre_legible <- categoria_map[[cod_cat]]
+  gens <- df$Genericos
+  
+  tabla_cat <- data.frame(
+    genérico = gens,
+    SF = ifelse(gens %in% gen_fundamental, "✓", ""),
+    S  = ifelse(gens %in% genéricos_por_factor$SBC, "✓", ""),
+    E  = ifelse(gens %in% genéricos_por_factor$Energ, "✓", ""),
+    TC = ifelse(gens %in% genéricos_por_factor$TC, "✓", "")
+  )
+
+  fila_encabezado <- tibble(
+    genérico = nombre_legible,
+    SF = "", S = "", E = "", TC = ""
+  )
+  
+  bind_rows(fila_encabezado, tabla_cat)
+})
+
+cuadro_2_colores <- cuadro_2_expandido %>%
+  mutate(
+    SF = ifelse(SF == "✓", cell_spec("✓", color = "black", bold = TRUE), SF),
+    S  = ifelse(S == "✓", cell_spec("✓", color = "#C5123B", bold = TRUE), S),
+    E  = ifelse(E == "✓", cell_spec("✓", color = "#FFBB33", bold = TRUE), E),
+    TC = ifelse(TC == "✓", cell_spec("✓", color = "#12C53B", bold = TRUE), TC)
+  )
+
+kable(cuadro_2_colores, escape = FALSE, format = "html",
+      col.names = c("Genérico", "SF", "S", "E", "TC"),
+      caption = "Cuadro 2. Genéricos del INPC subyacente clasificados por tipo de choque") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  row_spec(which(cuadro_2_colores$SF == "" & cuadro_2_colores$S == ""), 
+           bold = TRUE, background = "#f0f0f0")
+
+```
+```{r}
+library(kableExtra)
+
+tabla_html <- kable(cuadro_2_colores, escape = FALSE, format = "html",
+      col.names = c("Genérico", "SF", "S", "E", "TC"),
+      caption = "Cuadro 2. Genéricos del INPC subyacente clasificados por tipo de choque") %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover")) %>%
+  row_spec(which(cuadro_2_colores$SF == "" & cuadro_2_colores$S == ""), 
+           bold = TRUE, background = "#f0f0f0")
+
+ruta_archivo <- "../results/cuadro_2.html"
+
+save_kable(tabla_html, file = ruta_archivo)
+```
